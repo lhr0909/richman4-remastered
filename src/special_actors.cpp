@@ -28,6 +28,11 @@ void prize_voice(Random &random, const Callbacks &callbacks, std::size_t owner, 
     if (price && callbacks.voice)
         callbacks.voice(owner, category);
 }
+void show(const Callbacks &callbacks, std::size_t owner, std::string format, std::vector<BoxArgument> arguments,
+          std::uint32_t ms = 1500) {
+    if (callbacks.box)
+        callbacks.box(owner, MessageBox{std::move(format), std::move(arguments), ms});
+}
 void append(Result &result, EffectKind kind, std::size_t slot, std::int32_t target, std::int32_t amount,
             std::uint16_t node) {
     result.effects.push_back({kind, slot, target, amount, node});
@@ -94,6 +99,10 @@ Result interact(World &world, Random &random, std::size_t slot, bool stopped, co
         if (!callbacks.remove_object)
             return missing("特殊角色道具拾取规则尚未接入");
         callbacks.remove_object(kind == 13 ? 13 : kind == 14 ? 14 : object_id);
+        // core_actions:3043/3193/3315/3438/3531: "小偷偷得%s\n\n給%s！" (object, owner).
+        show(callbacks, owner, "小偷偷得%s\n\n給%s！", {BoxArgument::object(static_cast<unsigned>(kind)), BoxArgument::player(owner)});
+        if (kind == 14)
+            show(callbacks, owner, "得到５００點券！", {});
         if (kind == 14) {
             auto &points = world.players[owner].state.points;
             points = static_cast<std::uint16_t>(points + 500U);
@@ -103,6 +112,8 @@ Result interact(World &world, Random &random, std::size_t slot, bool stopped, co
         } else {
             const auto tool = kind == 13 ? services::receive_random_tool(world, random, owner)
                                          : static_cast<std::uint8_t>(kind - 14);
+            if (tool && kind == 13)
+                show(callbacks, owner, "得到%s！", {BoxArgument::tool(tool)});
             if (tool) {
                 if (kind != 13)
                     (void)receive_tool(world.players[owner].state.tool_amounts, world.tool_supply, tool);
@@ -130,6 +141,8 @@ Result interact(World &world, Random &random, std::size_t slot, bool stopped, co
                     if (slot == 4) {
                         const auto points = static_cast<std::uint16_t>(target.points / 2);
                         if (points) {
+                            show(callbacks, owner, "偷取%s\n\n%d點點券！",
+                                 {BoxArgument::player(victim), BoxArgument::number(points)}, 1000);
                             target.points = static_cast<std::uint16_t>(target.points - points);
                             auto &destination = world.players[owner].state.points;
                             destination = static_cast<std::uint16_t>(destination + points);
@@ -141,6 +154,8 @@ Result interact(World &world, Random &random, std::size_t slot, bool stopped, co
                         (void)consume_card(target.cards, world.card_supply, card);
                         receive_card(world.players[owner].state.cards, world.card_supply,
                                      services::card_prices, card);
+                        show(callbacks, owner, "奪取%s%s！", {BoxArgument::player(victim), BoxArgument::card(card)},
+                             1000);
                         append(result, EffectKind::card_taken, slot, static_cast<std::int32_t>(victim), card,
                                node_id);
                     }
@@ -149,6 +164,7 @@ Result interact(World &world, Random &random, std::size_t slot, bool stopped, co
             if (slot == 5 && event == 14) {
                 if (!callbacks.pay)
                     return missing("特殊角色银行结算尚未接入");
+                std::int32_t total = 0;
                 for (std::size_t victim = 0; victim < world.players.size(); ++victim) {
                     const auto &target = world.players[victim].state;
                     if (victim == owner || !target.controller_flags)
@@ -159,7 +175,11 @@ Result interact(World &world, Random &random, std::size_t slot, bool stopped, co
                     callbacks.pay(static_cast<std::int32_t>(victim), owner, amount, 5);
                     append(result, EffectKind::bank_taken, slot, static_cast<std::int32_t>(victim), amount,
                            node_id);
+                    total = std::bit_cast<std::int32_t>(std::bit_cast<std::uint32_t>(total) +
+                                                        std::bit_cast<std::uint32_t>(amount));
                 }
+                show(callbacks, owner, "強盜搶奪銀行\n\n得款%d元\n\n給%s！",
+                     {BoxArgument::number(total), BoxArgument::player(owner)}, 2000);
             }
         } else if (stopped) {
             const auto code = node.type_and_index;
@@ -205,6 +225,12 @@ Result interact(World &world, Random &random, std::size_t slot, bool stopped, co
                 if (!callbacks.pay)
                     return missing("特殊角色地产结算尚未接入");
                 const auto money = std::bit_cast<std::int32_t>(amount);
+                if (slot == 6) // core_actions:3852/3939
+                    show(callbacks, owner, "勒索%s\n\n%d元保護費！",
+                         {BoxArgument::player(static_cast<std::size_t>(payer)), BoxArgument::number(money)});
+                else // core_actions:3886/3974 (lands, facilities) and 4016 (companies)
+                    show(callbacks, owner, payer >= 100 ? "取走盈餘\n\n%d元！" : "取走過路費\n\n%d元！",
+                         {BoxArgument::number(money)});
                 callbacks.pay(payer, owner, money, 0);
                 append(result, EffectKind::property_taken, slot, payer, money, node_id);
             }

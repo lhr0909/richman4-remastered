@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "rich4/message_box.hpp"
 #include "rich4/random.hpp"
 #include "rich4/world.hpp"
 #include <functional>
@@ -30,6 +31,8 @@ struct Callbacks {
     std::function<void(std::size_t, std::uint8_t)> sound;
     // Presentation only: the dog (kind 11) was met, on foot (fight, then hospital) or riding.
     std::function<void(std::size_t, bool)> dog;
+    // Optional, presentation only: an original timed box (fcn_00440cac) for the player.
+    std::function<void(std::size_t, MessageBox)> box;
 };
 struct Result {
     bool supported = true, applied = false, stop_movement = false;

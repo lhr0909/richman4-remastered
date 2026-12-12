@@ -33,6 +33,7 @@ constexpr ui::TextStyle news_style{28, near_white, true, true, false, near_black
 constexpr ui::TextStyle news_row_style{24, near_white, true, true, false, near_black};
 // create_font(0x1c, 0xffffff, 0x101010, 6, 0): bold 28 px white with 4-direction outline.
 constexpr ui::TextStyle god_style{28, ui::color(255, 255, 255), true, false, true, near_black};
+constexpr ui::TextStyle clerk_style{20, near_black, true, false, false, 0}; // loan-desk balloon
 
 // Portrait frame - 1 per speech slot (§1.4).
 constexpr std::array<std::uint8_t, 27> slot_moods{0, 0, 0, 2, 2, 2, 3, 3, 3, 2, 2, 2, 3, 3,
@@ -106,7 +107,69 @@ std::string company_name(const World &world, std::int32_t company) {
     return stock_name(world, world.commercials[std::size_t(company)].stock_index);
 }
 
+// _rich4_god_names (0x47ed7a): map-object names by object kind 1..18.
+constexpr std::array<std::string_view, 18> object_names{
+    "小財神", "大財神", "小福神", "大福神", "小窮神", "大窮神", "小衰神", "大衰神", "天使",
+    "惡魔",   "惡犬",   "土地公", "禮物",   "寶箱",   "死神",   "路障",   "地雷",   "定時炸彈"};
+// Fee table 0x47517c.
+constexpr std::array<std::string_view, 13> fee_names{"過路費", "房租費", "加油費", "修車費", "店租費",
+                                                     "住宿費", "旅遊費", "保險費", "電腦費", "工程費",
+                                                     "水費",   "電費",   "購物費"};
+
 } // namespace
+
+std::string box_text(const MessageBox &box, const World &world) {
+    std::string result;
+    auto next = box.arguments.begin();
+    const auto &pattern = box.format;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        if (pattern[i] != '%' || i + 1 >= pattern.size() || (pattern[i + 1] != 's' && pattern[i + 1] != 'd')) {
+            result += pattern[i];
+            continue;
+        }
+        ++i;
+        if (next == box.arguments.end())
+            continue;
+        const auto &argument = *next++;
+        const auto v = argument.value;
+        using Kind = BoxArgument::Kind;
+        switch (argument.kind) {
+        case Kind::number:
+            result += std::to_string(v);
+            break;
+        case Kind::player:
+            result += player_name(world, v);
+            break;
+        case Kind::card:
+            if (v >= 1 && std::size_t(v) <= services::card_names.size())
+                result += services::card_names[std::size_t(v - 1)];
+            break;
+        case Kind::tool:
+            if (v >= 1 && std::size_t(v) <= services::tool_names.size())
+                result += services::tool_names[std::size_t(v - 1)];
+            break;
+        case Kind::object:
+            if (v >= 1 && std::size_t(v) <= object_names.size())
+                result += object_names[std::size_t(v - 1)];
+            break;
+        case Kind::fee:
+            if (v >= 0 && std::size_t(v) < fee_names.size())
+                result += fee_names[std::size_t(v)];
+            break;
+        case Kind::property:
+            result += property_name(world, static_cast<std::uint16_t>(v));
+            break;
+        case Kind::company:
+            if (v > 0 && std::size_t(v) < world.commercials.size())
+                result += strip_spaces(ui::big5(world.commercials[std::size_t(v)].name));
+            break;
+        case Kind::stock:
+            result += stock_name(world, v);
+            break;
+        }
+    }
+    return result;
+}
 
 Item speech_bubble(std::uint8_t character, unsigned category, std::optional<std::size_t> focus) {
     Item item;
@@ -323,6 +386,28 @@ std::optional<Item> from_event(const GameEvent &event, const World &world) {
                    1000);
     case Announcement::mini_game_points: // SG:4392: sprintf(0x463797 "得點券%d點"), fcn_00440cac(2000)
         return box("得點券" + std::to_string(event.amount) + "點", 2000);
+    case Announcement::message_box:
+        if (event.box.card) // card-art boxes are drawn by the item screens (items.hpp)
+            return std::nullopt;
+        if (event.box.style == MessageBox::Style::bank_clerk) {
+            Item item;
+            item.kind = Item::Kind::bank_clerk;
+            item.text = box_text(event.box, world);
+            item.minimum_ms = event.box.ms;
+            return item;
+        }
+        if (event.box.style == MessageBox::Style::bubble) { // a literal line in the player's own speech bubble, no voice
+            if (event.player >= world.players.size())
+                return std::nullopt;
+            Item item;
+            item.kind = Item::Kind::bubble;
+            item.focus = event.player;
+            item.character = static_cast<std::uint8_t>(world.players[event.player].state.character % 12);
+            item.text = box_text(event.box, world);
+            item.minimum_ms = event.box.ms;
+            return item;
+        }
+        return box(box_text(event.box, world), event.box.ms);
     case Announcement::none:
         break;
     }
@@ -449,7 +534,7 @@ void draw_yes_no_strip(Frame &frame, int centre_x, int centre_y, int yes_id, std
 void Overlay::push(Item item) {
     if (item.kind == Item::Kind::bubble) {
         // Repeat suppression: the same line twice in a row is shown once.
-        const auto key = std::to_string(item.voice);
+        const auto key = item.voice ? std::to_string(item.voice) : "text:" + item.text;
         if (key == last_bubble_)
             return;
         last_bubble_ = key;
@@ -560,6 +645,27 @@ void Overlay::draw_item(Frame &frame, const Item &item) {
     case Item::Kind::god_caption:
         draw_text(frame, item.text, 220, 460, 7, god_style);
         break;
+    case Item::Kind::bank_clerk: {
+        // fcn_0043695e: the loan desk (Panel 23) over the board viewport; the info panel at x 440
+        // stays. Clerk blink (frames 7,6,7,5), talking mouth 9/10, balloon 21 (as BankScreen).
+        constexpr graphics::Rect left{0, 0, 440, 480};
+        const auto at = [&](std::size_t index, int x, int y) { // top-left placement, like Frame::picture
+            const auto &image = frame.artwork.frame('p', 23, index);
+            graphics::blit(canvas, image, x + image.origin_x, y + image.origin_y, left);
+        };
+        const auto &desk = frame.artwork.frame('p', 23, 0);
+        graphics::blit(canvas, desk, desk.origin_x, desk.origin_y, left);
+        graphics::blit(canvas, frame.artwork.frame('p', 23, 1), 320, 240, left);
+        const auto blink = (frame.ticks / 100) % 40;
+        if (blink < 4) {
+            constexpr std::array<std::size_t, 4> eyes{7, 6, 7, 5};
+            at(eyes[blink], 140, 114);
+        }
+        at((frame.ticks / 150) % 2 ? 9 : 10, 140, 152);
+        at(21, 240, 80);
+        draw_text(frame, item.text, 357, 151, 4, clerk_style);
+        break;
+    }
     }
 }
 

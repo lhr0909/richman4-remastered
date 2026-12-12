@@ -654,7 +654,11 @@ CardResult apply_card(World &w, Random &random, std::size_t actor, const CardUse
                 payer = redirect;
         }
         if (payer != std::int32_t(actor)) {
-            cb.pay(payer, std::int32_t(actor), w.players.at(std::size_t(payer)).state.cash / 5, 0);
+            const auto levy = w.players.at(std::size_t(payer)).state.cash / 5;
+            cb.pay(payer, std::int32_t(actor), levy, 0);
+            if (cb.box) // rich4_card_chashuika.asm:172
+                cb.box(actor, MessageBox{"抽取%s\n\n%d元稅金！",
+                                         {BoxArgument::player(std::size_t(payer)), BoxArgument::number(levy)}});
             say(cb, std::size_t(payer), 2, id, 2);
         }
         return used();

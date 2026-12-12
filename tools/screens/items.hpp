@@ -62,6 +62,8 @@ class Screens {
     void draw_magic_cast(Frame &);
     // Queue popups for computer and passive card uses reported by the core.
     void observe(const GameEvent &, const World &);
+    // An original card-art box (fcn_00441f73) reached in presentation order: card art + caption.
+    void show_card_box(std::uint8_t card, std::string caption);
     // Animated original cursor sprites on the map targets of a decision.
     void draw_targets(Frame &, const GameDecision &, const board::Camera &, std::optional<std::size_t> selected,
                       const std::function<void(std::size_t)> &tap);
@@ -97,6 +99,7 @@ class Screens {
         std::uint8_t card;
         std::uint64_t until = 0;
         std::function<void()> then;
+        std::string caption{}; // fcn_00441f73 text; empty = "使用<card>"
     };
     struct Press {
         std::string owner;

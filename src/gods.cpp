@@ -3,6 +3,7 @@
 #include "rich4/calendar.hpp"
 #include "rich4/legacy_float.hpp"
 #include "rich4/services.hpp"
+#include <array>
 #include <bit>
 #include <stdexcept>
 
@@ -47,6 +48,29 @@ void income_voice(const World &world, Random &random, const Callbacks &callbacks
         voice(callbacks, actor, static_cast<std::uint8_t>(6 + (random.next() & 1U)));
     else if (amount >= mul32(2000, world.header.price_index))
         voice(callbacks, actor, 8);
+}
+void show(const Callbacks &callbacks, std::size_t slot, std::string format, std::vector<BoxArgument> arguments = {}) {
+    if (callbacks.box)
+        callbacks.box(slot, MessageBox{std::move(format), std::move(arguments)});
+}
+bool is_park(const World &world, std::uint16_t code) {
+    return code > 4000 && code < 6000 && code - 4000U < world.facilities.size() &&
+           world.facilities[code - 4000U].facility_type == 0;
+}
+// fcn_0040f381 (god 9) / fcn_0040f8be (gods 3, 4): "%s顯靈\n\n加蓋一層房屋！". A park shows it
+// before the upgrade attempt (flag 0x800); anything else only once a floor was added.
+std::uint32_t blessed_upgrade(const World &world, std::size_t actor, std::uint16_t code, unsigned god,
+                              const Callbacks &callbacks) {
+    constexpr const char *format = "%s顯靈\n\n加蓋一層房屋！";
+    const bool park = is_park(world, code);
+    if (park)
+        show(callbacks, actor, format, {BoxArgument::object(god)});
+    const auto result = callbacks.upgrade_property(code);
+    if ((result & 1U) && !park)
+        show(callbacks, actor, format, {BoxArgument::object(god)});
+    if ((result & 1U) && callbacks.sound)
+        callbacks.sound(actor, 50); // ref_004823da, the upgrade sound
+    return result;
 }
 bool ended(const Callbacks &callbacks) {
     return callbacks.game_over && callbacks.game_over();
@@ -242,11 +266,17 @@ Result attach(World &world, Random &random, std::size_t actor, std::uint16_t id,
             income_voice(world, random, callbacks, actor, amount);
     } else if (kind == 3 || kind == 4) {
         unsigned worth = 0;
+        std::array<std::uint8_t, 2> cards{};
         for (unsigned i = 0; i < (kind == 3 ? 1U : 2U); ++i) {
-            const auto card = services::receive_random_card(world, random, actor);
-            if (card)
-                worth += services::card_prices[card - 1];
+            cards[i] = services::receive_random_card(world, random, actor);
+            if (cards[i])
+                worth += services::card_prices[cards[i] - 1];
         }
+        if (kind == 3 && cards[0]) // fcn_0040ed8f
+            show(callbacks, actor, "%s附身\n\n得到%s！", {BoxArgument::object(3), BoxArgument::card(cards[0])});
+        else if (kind == 4) // fcn_0040ee50
+            show(callbacks, actor, "大福神附身\n\n得到%s及%s！",
+                 {BoxArgument::card(cards[0]), BoxArgument::card(cards[1])});
         // Original speaks for current_player even when attach was called on another slot.
         prize_voice(random, callbacks, world.header.current_player, worth);
     } else if (kind == 6) {
@@ -256,6 +286,7 @@ Result attach(World &world, Random &random, std::size_t actor, std::uint16_t id,
         if (count) {
             const auto card = player.state.cards[random.next() % count];
             (void)consume_card(player.state.cards, world.card_supply, card);
+            show(callbacks, actor, "小衰神附身\n\n遺失%s！", {BoxArgument::card(card)}); // fcn_0040f083
         }
     } else if (kind == 8) {
         (void)drop_half_cards(player.state.cards, world.card_supply);
@@ -318,6 +349,7 @@ Result touch(World &world, Random &random, std::size_t actor, std::uint16_t id, 
         callbacks.remove_object(13);
         if (callbacks.sound)
             callbacks.sound(actor, 35); // core_actions.asm:2981 board preset [6]
+        show(callbacks, actor, "得到%s！", {BoxArgument::tool(tool)}); // core_actions:2990
         prize_voice(random, callbacks, actor, services::tool_prices[tool - 1]);
         return {true, true, false, "获得道具"};
     }
@@ -325,6 +357,7 @@ Result touch(World &world, Random &random, std::size_t actor, std::uint16_t id, 
         callbacks.remove_object(14);
         if (callbacks.sound)
             callbacks.sound(actor, 36); // core_actions.asm:3121 board preset [7]
+        show(callbacks, actor, "得到５００點券！"); // core_actions:3133
         player.state.points = static_cast<std::uint16_t>(player.state.points + 500);
         voice(callbacks, actor, 0);
         return {true, true, false, "获得500点"};
@@ -346,7 +379,7 @@ Result after_property(World &world, std::size_t actor, std::uint16_t node, const
     if (god == 9) {
         if (!callbacks.upgrade_property)
             return missing("神明房屋升级规则尚未接入");
-        const auto result = callbacks.upgrade_property(code);
+        const auto result = blessed_upgrade(world, actor, code, 9, callbacks);
         return {true, (result & 1U) != 0, false, (result & 1U) ? "神明帮助房屋升级" : ""};
     }
     std::uint8_t *owner = nullptr;
@@ -375,6 +408,7 @@ Result after_property(World &world, std::size_t actor, std::uint16_t node, const
             return missing("神明房屋降级规则尚未接入");
         if (*owner)
             callbacks.hostility(*owner - 1, actor, mul32(code < 4000 ? 60 : 30, world.header.price_index));
+        show(callbacks, actor, "小惡魔顯靈\n\n拆毀一層房屋！");
         callbacks.downgrade_property(code);
         return {true, true, false, "神明破坏房屋"};
     }
@@ -398,6 +432,7 @@ Result after_property(World &world, std::size_t actor, std::uint16_t node, const
             intervals[world.lease_mode]);
     }
     *owner = static_cast<std::uint8_t>(actor + 1);
+    show(callbacks, actor, "土地公顯靈\n\n強佔土地！");
     voice(callbacks, world.header.current_player, 0);
     return {true, true, false, "神明取得地产"};
 }
@@ -409,7 +444,7 @@ Result after_successful_purchase(World &world, Random &random, std::size_t actor
         return {};
     if (!callbacks.upgrade_property)
         return missing("福神房屋升级规则尚未接入");
-    const auto result = callbacks.upgrade_property(world.nodes.at(node).type_and_index);
+    const auto result = blessed_upgrade(world, actor, world.nodes.at(node).type_and_index, god, callbacks);
     if (result & 1U)
         voice(callbacks, actor, static_cast<std::uint8_t>((result & 0x80U) ? 15 : random.next() & 1U));
     return {true, (result & 1U) != 0, false, (result & 1U) ? "福神帮助房屋升级" : ""};
