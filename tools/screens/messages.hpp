@@ -21,7 +21,7 @@ namespace rich4::native::messages {
 inline constexpr int skip_button = 900; // Full-screen tap-to-skip hit while an overlay is up.
 
 struct Item {
-    enum class Kind { bubble, box, news, fortune, god_caption };
+    enum class Kind { bubble, box, news, fortune, god_caption, bank_clerk };
     Kind kind = Kind::bubble;
     std::optional<std::size_t> focus; // Player slot the camera centres on (bubbles).
     std::uint8_t character = 0;       // Bubble portrait / fortune portrait.
@@ -54,6 +54,8 @@ struct Audio {
 // line with the call site's mood; nullopt for an empty table slot.
 [[nodiscard]] std::optional<Item> item_speech_bubble(std::uint8_t character, SpeechTable table, unsigned slot,
                                                      std::uint8_t mood, std::optional<std::size_t> focus);
+// Text of an original message box, with ids resolved to the names the original printed.
+[[nodiscard]] std::string box_text(const MessageBox &box, const World &world);
 // Translates a core event into its original overlay (nothing for plain notices).
 [[nodiscard]] std::optional<Item> from_event(const GameEvent &event, const World &world);
 // Yes/no prompts (§2.2): buy/upgrade land or facility. Others keep their own dialogs.

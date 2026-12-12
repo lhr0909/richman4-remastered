@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "rich4/message_box.hpp"
 #include "rich4/events.hpp"
 #include <functional>
 #include <optional>
@@ -65,6 +66,8 @@ struct CardCallbacks : EventCallbacks {
     std::function<void(std::size_t speaker, std::uint8_t row, std::uint8_t card, std::uint8_t mood)> say;
     // Presentation only: a passive card fires inside a card rule (復仇卡 18), for the card-art popup.
     std::function<void(std::size_t holder, std::uint8_t card)> passive_card;
+    // Optional, presentation only: an original timed box for the player.
+    std::function<void(std::size_t, MessageBox)> box;
 };
 
 [[nodiscard]] bool active_card(std::uint8_t id) noexcept;

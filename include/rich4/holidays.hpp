@@ -30,6 +30,9 @@ struct Celebration {
     bool operator==(const Celebration &) const = default;
 };
 [[nodiscard]] std::optional<Celebration> celebration(calendar::Date date, std::uint16_t map, std::uint16_t stage);
+// fcn_00452444 flag 8: every player still in the game receives a random card that day, with a
+// card box per player (聖誕節 / 銀河系和平日 / 恐龍蛋節 / 除夕).
+[[nodiscard]] bool gives_cards(calendar::Date date, std::uint16_t map, std::uint16_t stage);
 [[nodiscard]] calendar::Date loan_due_date(calendar::Date current, std::uint16_t map, std::uint16_t stage);
 
 } // namespace rich4::holidays

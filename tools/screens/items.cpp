@@ -404,12 +404,25 @@ void Screens::draw_inventory(Frame &frame, GameSession &session, bool cards, con
 
 // §1.4 card art popup.
 void Screens::observe(const GameEvent &event, const World &world) {
+    if (event.announcement == Announcement::message_box)
+        return; // shown in presentation order through show_card_box
     if (!event.card || *event.card < 1 || *event.card > 30 || event.player >= world.players.size())
         return;
     // Human active cards already showed the popup when the tile was released.
     if ((world.players[event.player].state.controller_flags & 3U) == 1 && active_card(*event.card))
         return;
-    popups_.push_back({*event.card, 0, {}});
+    // Passive cards taking effect (rich4_card_passive.asm): "<holder>\n\n<card>生效！" with the art.
+    std::string caption;
+    if (*event.card == 18 || *event.card == 21)
+        caption = messages::box_text(
+            {"%s\n\n" + std::string(services::card_names[*event.card - 1U]) + "生效！", {BoxArgument::player(event.player)}},
+            world);
+    popups_.push_back({*event.card, 0, {}, std::move(caption)});
+}
+
+void Screens::show_card_box(std::uint8_t card, std::string caption) {
+    if (card >= 1 && card <= 30)
+        popups_.push_back({card, 0, {}, std::move(caption)});
 }
 
 void Screens::draw_popup(Frame &frame) {
@@ -444,8 +457,8 @@ void Screens::draw_popup(Frame &frame) {
         centred(frame, "卡", 220, 390, 56, ui::color(250, 236, 180));
     }
     keyed(frame, art(frame, 'd', 517, 5), 220, 129);
-    centred(frame, "使用" + std::string(services::card_names.at(card - 1)), 220, 129, 16, ui::color(240, 240, 240),
-            true, dark, false);
+    centred(frame, popup.caption.empty() ? "使用" + std::string(services::card_names.at(card - 1)) : popup.caption,
+            220, 129, 16, ui::color(240, 240, 240), true, dark, false);
     frame.hit(popup_skip_id, {0, 0, 640, 480}, [this] {
         if (popups_.empty())
             return;

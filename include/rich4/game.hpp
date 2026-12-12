@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "rich4/cards.hpp"
+#include "rich4/message_box.hpp"
 #include "rich4/save.hpp"
 
 namespace rich4 {
@@ -153,6 +154,8 @@ enum class Announcement : std::uint8_t {
     stolen,            // "搶得%s的\n\n%s" box (0x4652f8, 1500 ms) after a computer's 搶奪卡 pick:
                        // subject = victim, id 0 card / 1 tool, value = card or tool id.
     mini_game_points,  // Closed-mode mini-game "得點券%d點" box (2000 ms, SG:4392): amount 50..69.
+    message_box,       // Any other original timed box (fcn_00440cac) or card-art box (fcn_00441f73):
+                       // GameEvent::box holds the original format, arguments, hold time and card.
 };
 
 // Which original per-character speech table a bubble line comes from (docs/ui/messages.md §1.4).
@@ -184,6 +187,7 @@ struct GameEvent {
     // Presentation-only sound cue (Effect.mkf index) the app plays when it presents this event,
     // e.g. 54 god leaves, 35/36 gift pickups, 56 forced turn-around, 15 工程車 demolition swing.
     std::optional<std::uint8_t> sound = std::nullopt;
+    MessageBox box{}; // Announcement::message_box only.
     bool operator==(const GameEvent &) const = default; // pre-choice presentation replay matching
 };
 

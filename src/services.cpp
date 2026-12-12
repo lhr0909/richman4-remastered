@@ -2,6 +2,7 @@
 #include "rich4/services.hpp"
 #include "rich4/stocks.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <numeric>
 #include <stdexcept>
@@ -121,7 +122,8 @@ std::uint8_t receive_random_tool(World &world, Random &random, std::size_t slot)
         (void)receive_tool(world.players.at(slot).state.tool_amounts, world.tool_supply, id);
     return id; // Original returns the selected ID even if the per-type cap rejects it.
 }
-Shop open_shop(World &world, Random &random, std::size_t slot, std::uint16_t property) {
+Shop open_shop(World &world, Random &random, std::size_t slot, std::uint16_t property,
+               const std::function<void(const Shop &)> &gift) {
     Shop shop;
     const auto &player = world.players.at(slot).state;
     if (property > 6000 && property < 8000 && world.commercials.at(property - 6000).owner_code == slot + 1) {
@@ -129,6 +131,8 @@ Shop open_shop(World &world, Random &random, std::size_t slot, std::uint16_t pro
             shop.gift_tool = receive_random_tool(world, random, slot);
         else
             shop.gift_card = receive_random_card(world, random, slot);
+        if (gift)
+            gift(shop);
     }
     if (player.controller_flags != 1) {
         computer_shop(world, shop, slot);
@@ -283,19 +287,40 @@ bool apply_magic(World &world, Random &random, std::size_t actor, std::span<cons
         (effect == 5 && !callbacks.upgrade) || (effect == 9 && !callbacks.downgrade) ||
         (effect == 7 && !callbacks.turn_around) || (effect == 11 && !callbacks.auction))
         return false;
+    // fcn_00431caa: the camera moves to each target in turn, which gets "<name>\n\n<effect>"
+    // (1500 ms) before the effect; effects 5/7/9/11 show it only when they apply.
+    static constexpr std::array<std::string_view, 12> texts{
+        "變賣所有卡片", "抽取命運三張", "立刻坐牢三天", "原地停留一回合", "存入所有現金", "就地加蓋房屋",
+        "得一張卡片",   "向後轉",       "變賣所有道具", "就地拆除房屋",   "住院檢查三天", "拍賣當格土地"};
+    const auto show = [&](std::size_t slot) {
+        if (callbacks.box)
+            callbacks.box(slot, MessageBox{"%s\n\n" + std::string(texts[effect]), {BoxArgument::player(slot)}});
+    };
+    const auto hold = [&](std::uint32_t ms) {
+        if (callbacks.hold)
+            callbacks.hold(ms);
+    };
+    const auto puzzled = [&](std::size_t slot) {
+        if (callbacks.puzzled)
+            callbacks.puzzled(slot);
+    };
     for (const auto slot : targets) {
         auto &player = world.players.at(slot);
         switch (effect) {
         case 0:
+            show(slot);
             player.state.points = static_cast<std::uint16_t>(
                 player.state.points + sell_all_cards(player.state.cards, world.card_supply, card_prices));
+            hold(200);
             break;
         case 1:
+            show(slot);
             for (unsigned i = 0; i < 3; ++i)
                 callbacks.fortune(slot);
             break;
         case 2:
         case 10: {
+            show(slot);
             callbacks.hostility(slot, actor,
                                 std::bit_cast<std::int32_t>(std::uint32_t(world.header.price_index) * 90U));
             const int target = callbacks.defense(slot);
@@ -308,27 +333,38 @@ bool apply_magic(World &world, Random &random, std::size_t actor, std::span<cons
             break;
         }
         case 3:
+            show(slot);
             player.status.days_stopping = static_cast<std::uint8_t>((player.status.days_stopping + 1) & 0x7f);
             break;
         case 4:
+            show(slot);
             player.state.bank_balance = add(player.state.bank_balance, player.state.cash);
             player.state.cash = 0;
+            hold(200);
             break;
         case 5:
-            if (const auto property = property_under(world, slot))
+            if (const auto property = property_under(world, slot)) {
+                show(slot);
                 callbacks.upgrade(property);
+                puzzled(slot);
+            }
             break;
         case 6:
-            (void)receive_random_card(world, random, slot);
+            if (const auto card = receive_random_card(world, random, slot); card && callbacks.box)
+                callbacks.box(slot, MessageBox{"%s\n\n得到%s！", {BoxArgument::player(slot), BoxArgument::card(card)}});
             break;
         case 7: {
             const auto &status = player.status;
             if (!status.days_in_hotel && !status.days_disappearing && !status.days_in_prison &&
-                !status.days_in_hospital)
+                !status.days_in_hospital) {
+                show(slot);
                 callbacks.turn_around(slot);
+                hold(500);
+            }
             break;
         }
         case 8: {
+            show(slot);
             const auto transport = player.state.traffic_method & 3U;
             if (transport) {
                 const auto index = transport == 1 ? 4U : transport == 2 ? 5U : 11U;
@@ -339,15 +375,22 @@ bool apply_magic(World &world, Random &random, std::size_t actor, std::span<cons
             player.state.points = static_cast<std::uint16_t>(
                 player.state.points +
                 sell_stored_tools(player.state.tool_amounts, world.tool_supply, tool_prices));
+            hold(200);
             break;
         }
         case 9:
-            if (const auto property = property_under(world, slot))
+            if (const auto property = property_under(world, slot)) {
+                show(slot);
                 callbacks.downgrade(property);
+                puzzled(slot);
+            }
             break;
         case 11:
-            if (const auto property = property_under(world, slot))
+            if (const auto property = property_under(world, slot)) {
+                show(slot);
                 callbacks.auction(property, slot);
+                puzzled(slot);
+            }
             break;
         default:
             break;

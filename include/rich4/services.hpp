@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "rich4/message_box.hpp"
 #include "rich4/random.hpp"
 #include "rich4/world.hpp"
 #include <functional>
@@ -36,7 +37,10 @@ struct Shop {
 };
 // Human: construct one visit's finite shelf. Computer: run the original trading
 // policy, no cosmetic/UI random calls. Owner gifts precede both paths.
-Shop open_shop(World &, Random &, std::size_t player, std::uint16_t property = 0);
+// `gift` (optional) runs right after an owner's gift, before the shelf draws: the original shows
+// "歡迎董事長光臨\n\n送您%s！" there and says the price line (which can draw rand()).
+Shop open_shop(World &, Random &, std::size_t player, std::uint16_t property = 0,
+               const std::function<void(const Shop &)> &gift = {});
 bool buy_card(World &, Shop &, std::size_t player, std::uint8_t card);
 bool buy_tool(World &, Shop &, std::size_t player, std::uint8_t tool);
 bool sell_card(World &, Shop &, std::size_t player, std::uint8_t card);
@@ -56,6 +60,11 @@ struct MagicCallbacks {
     std::function<void(std::uint16_t)> upgrade, downgrade;
     std::function<void(std::uint16_t, std::size_t)> auction;
     std::function<void(std::size_t)> turn_around;
+    // Optional, presentation only (fcn_00431caa): the per-target box, the target's "？？？..."
+    // line after a building effect, and the short holds after some effects (ms).
+    std::function<void(std::size_t, MessageBox)> box;
+    std::function<void(std::size_t)> puzzled;
+    std::function<void(std::uint32_t)> hold;
 };
 // Missing required callbacks return false before any mutation. A caller may
 // suspend/replay callbacks using a World + RNG snapshot for nested UI decisions.

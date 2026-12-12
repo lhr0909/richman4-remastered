@@ -250,6 +250,15 @@ struct GameSession::Impl {
         events.push_back(std::move(event));
         return events.back();
     }
+    // Original timed message box (fcn_00440cac) or, with a card, the card-art box (fcn_00441f73).
+    // Presentation only. `slot` is the player the box belongs to (camera/log); special actors
+    // pass their owner.
+    GameEvent &announce_box(std::size_t slot, std::string format, std::vector<BoxArgument> arguments = {},
+                            std::uint32_t ms = 1500, std::uint8_t card = 0) {
+        auto &event = announce(Announcement::message_box, std::min(slot, world.players.size() - 1));
+        event.box = {std::move(format), std::move(arguments), ms, card};
+        return event;
+    }
     // Card/tool speech bubble (_rich4_player_say with a card or tool table line). Like the
     // original, an absent speaker (disappeared, sleepwalking, hibernating) says nothing.
     void speak(std::size_t slot, SpeechTable table, unsigned line, std::uint8_t mood) {
@@ -281,6 +290,15 @@ struct GameSession::Impl {
     void voice(std::size_t slot, std::uint8_t category) {
         events.push_back(
             {GameEventKind::notice, slot, 0, world.players.at(slot).state.node_id, {}, category});
+    }
+    // fcn_0044f230: the price-dependent voice after receiving a prize (draws rand() for 51..100).
+    void prize_voice(std::size_t slot, unsigned price) {
+        if (price > 100)
+            voice(slot, 0);
+        else if (price > 50)
+            voice(slot, static_cast<std::uint8_t>(random.next() & 1U));
+        else if (price)
+            voice(slot, 2);
     }
     // AUDIO: presentation-only Effect.mkf cue (GameEvent::sound); never draws randomness.
     void cue(std::size_t slot, std::uint8_t sound) {
@@ -353,6 +371,11 @@ struct GameSession::Impl {
             pause(8);
         }
         set_phase(GamePhase::advancing_turn);
+    }
+    // Presentation-only wait of `ms` milliseconds (fcn_0045285e), as a pause with `property` = ms.
+    void hold_ms(std::uint32_t ms) {
+        effect(EffectKind::pause, actor(), actor_point(actor()));
+        effects.back().property = static_cast<std::uint16_t>(std::min<std::uint32_t>(ms, 0xffff));
     }
     // Presentation-only wait of `ticks` movement-state ticks (EffectKind::pause).
     void pause(std::uint8_t ticks) {
@@ -602,16 +625,25 @@ struct GameSession::Impl {
         run_rule(
             [this] {
                 const bool closed = card_callbacks().market_closed();
-                for (const auto &trade : stocks_ai::buy(world, random, actor(), closed))
+                // rich4.asm:15335 / 16035 (fcn_0042bf03 / fcn_0042c79f): one box per computer trade.
+                for (const auto &trade : stocks_ai::buy(world, random, actor(), closed)) {
+                    announce_box(actor(), "%s\n\n買進%s%d張",
+                                 {BoxArgument::player(actor()), BoxArgument::stock(static_cast<unsigned>(trade.stock)),
+                                  BoxArgument::number(trade.quantity)});
                     emit(GameEventKind::notice,
                          "电脑买入股票" + std::to_string(trade.stock + 1) + "，" +
                              std::to_string(trade.quantity) + "股",
                          trade.value);
-                for (const auto &trade : stocks_ai::sell(world, random, actor(), closed))
+                }
+                for (const auto &trade : stocks_ai::sell(world, random, actor(), closed)) {
+                    announce_box(actor(), "%s\n\n賣出%s%d張",
+                                 {BoxArgument::player(actor()), BoxArgument::stock(static_cast<unsigned>(trade.stock)),
+                                  BoxArgument::number(trade.quantity)});
                     emit(GameEventKind::notice,
                          "电脑卖出股票" + std::to_string(trade.stock + 1) + "，" +
                              std::to_string(trade.quantity) + "股",
                          trade.value);
+                }
                 reconcile_financing(false);
                 if (phase == GamePhase::finished || !player().controller_flags)
                     return;
@@ -773,8 +805,9 @@ struct GameSession::Impl {
                 if (occupants && remaining == 0) {
                     const auto other = static_cast<std::size_t>(std::countr_zero(occupants));
                     if (other < world.players.size() && !world.players[other].state.controller_flags) {
-                        (void)pay(static_cast<int>(actor()), -1, multiply32(1000, world.header.price_index),
-                                  0);
+                        const auto alms = multiply32(1000, world.header.price_index);
+                        announce_box(actor(), "施捨給乞丐%d元", {BoxArgument::number(alms)}); // core_actions:2758
+                        (void)pay(static_cast<int>(actor()), -1, alms, 0);
                         relocate_bankrupt(other);
                         if (phase == GamePhase::finished)
                             return;
@@ -895,6 +928,7 @@ struct GameSession::Impl {
                 return;
             }
             if (status().god_info == 7 || status().god_info == 8 || status().god_info == 15) {
+                investment_failed();
                 emit(GameEventKind::notice, "神明阻止这次房产交易");
                 finish_turn();
                 return;
@@ -961,14 +995,10 @@ struct GameSession::Impl {
         const float ally_ratio =
             ally_code && toll ? (numeric::Extended::from(ally_toll) / numeric::Extended::from(toll)).single()
                               : 0.0F;
-        if (status().god_info == 1)
-            toll >>= 1;
-        else if (status().god_info == 2)
-            toll = 0;
-        else if (status().god_info == 5)
-            toll = add32(toll, toll >> 1);
-        else if (status().god_info == 6)
-            toll = multiply32(toll, 2);
+        if (toll) // core_actions:726: the toll box comes first, with the amount before any god
+            announce_toll(owner, toll, ally_code ? std::optional<std::size_t>(ally_code - 1U) : std::nullopt,
+                          static_cast<std::uint16_t>(2000 + land_id));
+        toll = god_toll(toll, fee_toll);
         if (!toll) {
             finish_turn();
             return;
@@ -980,7 +1010,10 @@ struct GameSession::Impl {
             if (ally_code)
                 update_hostility(actor(), ally_code - 1U, ally_toll / 100);
             auto requested = toll;
-            const auto payer = select_toll_payer(requested, static_cast<int>(owner));
+            bool death = false;
+            const auto payer = select_toll_payer(requested, static_cast<int>(owner), false, true, &death);
+            if (death) // core_actions:881
+                announce_box(actor(), "死神顯靈\n\n由%s賠償%s", {BoxArgument::player(payer), BoxArgument::fee(fee_toll)});
             if (payer == owner || (ally_code && payer == ally_code - 1U))
                 return;
             const auto ally_amount =
@@ -988,12 +1021,15 @@ struct GameSession::Impl {
                     ? (numeric::Extended::from(requested) * numeric::Extended::from(ally_ratio)).integer()
                     : 0;
             pay_toll(owner, requested, payer,
-                     ally_code ? std::optional<std::size_t>(ally_code - 1U) : std::nullopt, ally_amount,
-                     static_cast<std::uint16_t>(2000 + land_id));
+                     ally_code ? std::optional<std::size_t>(ally_code - 1U) : std::nullopt, ally_amount);
             world.lands.at(land_id).removed_building = static_cast<std::uint32_t>(requested);
         });
     }
 
+    // fcn_0040fa61: a 小衰神 / 大衰神 / 死神 on the buyer vetoes the purchase or upgrade.
+    void investment_failed() {
+        announce_box(actor(), "%s顯靈\n\n投資失敗！", {BoxArgument::object(status().god_info)});
+    }
     bool transaction_blocked() const {
         return status().god_info == 7 || status().god_info == 8 || status().god_info == 15;
     }
@@ -1012,6 +1048,8 @@ struct GameSession::Impl {
         if (operation == 1)
             facility.facility_type = static_cast<std::uint8_t>(type);
         if (cost < 0 || player().cash < cost || transaction_blocked()) {
+            if (cost >= 0 && player().cash >= cost)
+                investment_failed();
             finish_turn();
             return;
         }
@@ -1066,14 +1104,10 @@ struct GameSession::Impl {
             if (facility.temporary_state)
                 toll = multiply32(toll, 2);
         }
-        if (status().god_info == 1)
-            toll >>= 1;
-        else if (status().god_info == 2)
-            toll = 0;
-        else if (status().god_info == 5)
-            toll = add32(toll, toll >> 1);
-        else if (status().god_info == 6)
-            toll = multiply32(toll, 2);
+        if (toll) // core_actions:1355: the facility charge box, before any god
+            announce_toll(owner, toll, std::nullopt, static_cast<std::uint16_t>(4000 + id), facility.facility_type,
+                          multiplier);
+        toll = god_toll(toll, facility_fee(facility.facility_type));
         if (!toll)
             return;
         update_hostility(actor(), owner, toll / 100);
@@ -1081,8 +1115,7 @@ struct GameSession::Impl {
                                              facility.facility_type != 1);
         if (payer == owner)
             return;
-        pay_toll(owner, toll, payer, std::nullopt, 0, static_cast<std::uint16_t>(4000 + id),
-                 facility.facility_type, multiplier);
+        pay_toll(owner, toll, payer);
         facility.removed_building = static_cast<std::uint32_t>(toll);
         if (phase == GamePhase::finished)
             return;
@@ -1386,6 +1419,9 @@ struct GameSession::Impl {
         if (quantity > 0) {
             const auto result = stocks::buy_stock(world, actor(), company.stock_index, quantity, false);
             emit(GameEventKind::bank_transfer, "认购原始股" + std::to_string(quantity) + "股", result.cost);
+            if (result.commercial_owner_changed) // fcn_0041d1a9
+                announce_box(actor(), world.commercials.at(id).commerce_type == 12 ? "恭喜您成為幫主！"
+                                                                                  : "恭喜您獲得經營權！");
         }
     }
     void commercial(std::size_t id) {
@@ -1422,8 +1458,10 @@ struct GameSession::Impl {
                     if (type == 1) {
                         absence = choose_roulette(0, id);
                         toll = multiply32(multiply32(company.toll_fee, absence), world.header.price_index);
-                        if (!absence)
+                        if (!absence) {
+                            announce_box(actor(), "不用出國！"); // core_actions:1911
                             voice(actor(), 2);
+                        }
                     } else if (type == 3)
                         toll = multiply32(company.toll_fee, std::bit_cast<std::int32_t>(world.round_counter));
                     else if (type == 5 || type == 6 || type == 12) {
@@ -1442,14 +1480,14 @@ struct GameSession::Impl {
                     }
                 }
             }
-            if (status().god_info == 1)
-                toll >>= 1;
-            else if (status().god_info == 2)
-                toll = 0;
-            else if (status().god_info == 5)
-                toll = add32(toll, toll >> 1);
-            else if (status().god_info == 6)
-                toll = multiply32(toll, 2);
+            if (toll) { // core_actions:2118: "%s\n\n董事長%s\n\n請付%d元%s" (幫主 for type 12)
+                const auto type = company.commerce_type;
+                announce_box(actor(), type == 12 ? "%s\n\n幫主%s\n\n請付%d元%s" : "%s\n\n董事長%s\n\n請付%d元%s",
+                             {BoxArgument::company(static_cast<unsigned>(id)),
+                              BoxArgument::player(company.owner_code - 1U), BoxArgument::number(toll),
+                              BoxArgument::fee(company_fee(type))});
+                toll = god_toll(toll, company_fee(type));
+            }
             const auto payer = select_toll_payer(toll, -1, absence != 0);
             if (payer == actor())
                 amount_voice(actor(), toll, 9);
@@ -1490,13 +1528,10 @@ struct GameSession::Impl {
                 ticket -= world.card_supply[card++];
             receive_card(player().cards, world.card_supply, services::card_prices,
                          static_cast<std::uint8_t>(card + 1));
-            const auto price = services::card_prices[card];
-            if (price > 100)
-                voice(actor(), 0);
-            else if (price > 50)
-                voice(actor(), static_cast<std::uint8_t>(random.next() & 1U));
-            else if (price)
-                voice(actor(), 2);
+            // core_actions:2537: card box "得到%s！" (fcn_00441f73), then the price voice.
+            announce_box(actor(), "得到%s！", {BoxArgument::card(static_cast<unsigned>(card + 1))}, 1500,
+                         static_cast<std::uint8_t>(card + 1));
+            prize_voice(actor(), services::card_prices[card]);
             emit(GameEventKind::notice, "获得卡片" + std::to_string(card + 1));
         }
         finish_turn();
@@ -1552,7 +1587,7 @@ struct GameSession::Impl {
         }
     }
     std::size_t select_toll_payer(std::int32_t &requested, int owner, bool compulsory_absence = false,
-                                  bool free_allowed = true) {
+                                  bool free_allowed = true, bool *death = nullptr) {
         const auto offered = [&] {
             return requested >= multiply32(2000, world.header.price_index) ||
                    requested > add32(player().cash, player().bank_balance);
@@ -1570,21 +1605,56 @@ struct GameSession::Impl {
                 if (i != payer && world.players[i].state.controller_flags &&
                     (world.players[i].status.god_info == 14 || world.players[i].status.god_info == 15)) {
                     payer = i;
+                    if (death)
+                        *death = true;
                     break;
                 }
         return payer;
     }
-    void pay_toll(std::size_t owner, std::int32_t requested, std::size_t payer,
-                  std::optional<std::size_t> ally = std::nullopt, std::int32_t ally_amount = 0,
-                  std::uint16_t property = 0, std::uint8_t facility_type = 0, int multiplier = 0) {
-        {
-            auto &box = announce(Announcement::toll, payer, facility_type);
-            box.property = property;
-            box.subject = static_cast<std::int32_t>(owner);
-            box.second_subject = ally ? static_cast<std::int32_t>(*ally) : -1;
-            box.amount = requested;
-            box.value = multiplier;
+    // The toll box ("此地屬%s 請付%d元%s", facility charges) of the arriving player.
+    void announce_toll(std::size_t owner, std::int32_t amount, std::optional<std::size_t> ally,
+                       std::uint16_t property, std::uint8_t facility_type = 0, int multiplier = 0) {
+        auto &box = announce(Announcement::toll, actor(), facility_type);
+        box.property = property;
+        box.subject = static_cast<std::int32_t>(owner);
+        box.second_subject = ally ? static_cast<std::int32_t>(*ally) : -1;
+        box.amount = amount;
+        box.value = multiplier;
+    }
+    // fcn_0041d709: a money god on the arriving player changes a toll, with its box; when the toll
+    // is waived the player also says the money-saved line (fcn_0044f567, event category 12).
+    std::int32_t god_toll(std::int32_t toll, std::uint8_t fee) {
+        std::int32_t result = toll;
+        const char *format = nullptr;
+        switch (status().god_info) {
+        case 1:
+            result = toll >> 1;
+            format = "小財神顯靈\n\n%s減免一半！";
+            break;
+        case 2:
+            result = 0;
+            format = "大財神顯靈\n\n免付%s！";
+            break;
+        case 5:
+            result = add32(toll, toll >> 1);
+            format = "小窮神顯靈\n\n%s加付50％！";
+            break;
+        case 6:
+            result = multiply32(toll, 2);
+            format = "大窮神顯靈\n\n加倍付%s！";
+            break;
+        default:
+            break;
         }
+        if (format && result != toll) {
+            announce_box(actor(), format, {BoxArgument::fee(fee)});
+            if (!result)
+                amount_voice(actor(), toll, 12);
+        }
+        return result;
+    }
+    void pay_toll(std::size_t owner, std::int32_t requested, std::size_t payer,
+                  std::optional<std::size_t> ally = std::nullopt, std::int32_t ally_amount = 0) {
         int most_hostile = -1;
         std::int32_t largest_hostility = 0;
         for (std::size_t i = 0; i < world.players.size(); ++i) {
@@ -1704,6 +1774,8 @@ struct GameSession::Impl {
             return;
         for (std::size_t i = 1; i < world.commercials.size(); ++i)
             if (world.commercials[i].commerce_type == 4) {
+                // fcn_0044ba63: "保險期間\n\n得到理賠金\n\n%d元" (2000 ms), then the payout.
+                announce_box(slot, "保險期間\n\n得到理賠金\n\n%d元", {BoxArgument::number(amount)}, 2000);
                 pay(static_cast<int>(i + 100), static_cast<int>(slot), amount, 1);
                 return;
             }
@@ -1879,7 +1951,13 @@ struct GameSession::Impl {
         if (!has_card(entry.state.cards, 19))
             return -1;
         int target = -1;
+        // _rich4_try_use_card_jiahuoka: the card box "%s\n\n嫁禍卡生效！" (fcn_00441f73) comes first,
+        // before a human is asked (even if they then keep the card) or a computer's target box.
+        const auto frame_box = [&] {
+            announce_box(slot, "%s\n\n嫁禍卡生效！", {BoxArgument::player(slot)}, 1500, 19);
+        };
         if (entry.state.controller_flags == 1) {
+            frame_box();
             const auto key = choice_sequence++;
             const auto found = event_choices.find(key);
             if (found != event_choices.end())
@@ -1932,7 +2010,10 @@ struct GameSession::Impl {
             (void)consume_card(entry.state.cards, world.card_supply, 19);
             events.push_back({GameEventKind::notice, slot, 0, entry.state.node_id,
                               "使用嫁禍卡，目標是" + player_name(static_cast<std::size_t>(target))});
-            events.back().card = 19;
+            if (entry.state.controller_flags != 1) { // card_passive:305, the computer's pick
+                frame_box();
+                announce_box(slot, "嫁禍給%s！", {BoxArgument::player(static_cast<std::size_t>(target))});
+            }
             // _rich4_try_use_card_jiahuoka: holder (mood 0), then the framed player (mood 2).
             card_speech(slot, 0, 19, 0);
             card_speech(static_cast<std::size_t>(target), 2, 19, 2);
@@ -2377,6 +2458,9 @@ struct GameSession::Impl {
         };
         callbacks.voice = [this](auto slot, auto category) { voice(slot, category); };
         callbacks.upgrade_property = [this](auto code) { return upgrade_for_god(code); };
+        callbacks.box = [this](auto slot, MessageBox box) {
+            announce_box(slot, std::move(box.format), std::move(box.arguments), box.ms, box.card);
+        };
         callbacks.downgrade_property = [this](auto code) {
             change_building(code, false);
             effect(EffectKind::demon_puff, actor(), property_point(code), code); // Data 526
@@ -2567,6 +2651,9 @@ struct GameSession::Impl {
             if (row == 2 && (card == 11 || card == 12))
                 card_picture(); // The owner complains after the monster/demolish picture.
             card_speech(slot, row, card, mood);
+        };
+        callbacks.box = [this](auto slot, MessageBox box) {
+            announce_box(slot, std::move(box.format), std::move(box.arguments), box.ms, box.card);
         };
         callbacks.passive_card = [this](auto slot, auto card) {
             events.push_back({GameEventKind::notice, slot, 0, world.players.at(slot).state.node_id,
@@ -2974,7 +3061,16 @@ struct GameSession::Impl {
     }
     void open_shop(std::uint16_t property_code) {
         shop_property = property_code;
-        shop = services::open_shop(world, random, actor(), property_code);
+        shop = services::open_shop(world, random, actor(), property_code, [this](const services::Shop &gift) {
+            // rich4_shop.asm:1956: the owner's gift box, then the price voice (fcn_0044f230).
+            if (gift.gift_tool) {
+                announce_box(actor(), "歡迎董事長光臨\n\n送您%s！", {BoxArgument::tool(gift.gift_tool)});
+                prize_voice(actor(), services::tool_prices[gift.gift_tool - 1U]);
+            } else if (gift.gift_card) {
+                announce_box(actor(), "歡迎董事長光臨\n\n送您%s！", {BoxArgument::card(gift.gift_card)});
+                prize_voice(actor(), services::card_prices[gift.gift_card - 1U]);
+            }
+        });
         if (human())
             shop_prompt();
         else {
@@ -3028,8 +3124,26 @@ struct GameSession::Impl {
         callbacks.hospital = [this](auto slot, auto duration) {
             add_confinement(slot, static_cast<int>(duration), true);
         };
-        callbacks.upgrade = [this](auto property) { change_building(property, true); };
-        callbacks.downgrade = [this](auto property) { change_building(property, false); };
+        // magic_house.asm 5 / 9: the building FLC (Data 553 rise / 529 demolish) at the plot, and
+        // the top-floor sparkle when the upgrade completes the building.
+        callbacks.upgrade = [this](auto property) {
+            effect(EffectKind::build_rise, actor(), property_point(property), property);
+            const auto before = property_level(property);
+            change_building(property, true);
+            sparkle_if_top_floor(property, before);
+        };
+        callbacks.downgrade = [this](auto property) {
+            effect(EffectKind::demolish, actor(), property_point(property), property);
+            change_building(property, false);
+        };
+        callbacks.box = [this](auto slot, MessageBox box) {
+            announce_box(slot, std::move(box.format), std::move(box.arguments), box.ms, box.card);
+        };
+        callbacks.puzzled = [this](auto slot) { // _rich4_player_say(slot, 0, "？？？...")
+            auto &event = announce_box(slot, "？？？...", {}, 1000);
+            event.box.style = MessageBox::Style::bubble;
+        };
+        callbacks.hold = [this](auto ms) { hold_ms(ms); }; // fcn_0045285e
         callbacks.turn_around = [this](auto slot) { turn_around(slot); };
         callbacks.auction = [this](auto property, auto seller) {
             auction(property, static_cast<int>(seller));
@@ -3100,14 +3214,25 @@ struct GameSession::Impl {
             return;
         const auto left = calendar::days_between(
             {world.header.date.year, world.header.date.month, world.header.date.day}, due);
-        if (left == 0) {
+        if (left == 0) { // fcn_00436a5a: the box, then the bank takes the loan back
+            announce_box(actor(), "貸款到期日\n\n強制執行！");
             const auto amount = player().loan;
             collect_bank_debt(actor(), amount);
             player().loan = 0;
             status().loan_due_date = 0;
             emit(GameEventKind::bank_transfer, "贷款到期，银行收回贷款", amount);
-        } else if (left > 0 && left <= 3)
+        } else if (left > 0 && left <= 3) {
+            if (left == 3 && player().controller_flags == 1) {
+                // fcn_0043695e: a human is shown the loan desk, the clerk saying three lines.
+                for (const char *line : {"%s您好", "您向銀行借貸的\n貸款即將到期。", "請不要忘記喔！"})
+                    announce_box(actor(), line, {BoxArgument::player(actor())}, 2000).box.style =
+                        MessageBox::Style::bank_clerk;
+            } else if (left == 1)
+                announce_box(actor(), "距貸款到期日\n\n還剩１天！");
+            else if (left == 2)
+                announce_box(actor(), "距貸款到期日\n\n還剩２天！");
             emit(GameEventKind::notice, "贷款将在" + std::to_string(left) + "天后到期");
+        }
     }
     void reconcile_financing(bool after_withdrawal) {
         int owner = -1;
@@ -3126,6 +3251,10 @@ struct GameSession::Impl {
                     bank_total = add32(bank_total, world.players[i].state.bank_balance);
             if (bank_total < state.special_finance) {
                 const auto amount = subtract32(state.special_finance, bank_total);
+                // fcn_00436b0a: 2500 ms, with the camera on the bank's owner.
+                announce_box(static_cast<std::size_t>(owner), "銀行資金準備\n\n不足%d元\n\n由經營者%s墊付！",
+                             {BoxArgument::number(amount), BoxArgument::player(static_cast<std::size_t>(owner))},
+                             2500);
                 collect_bank_debt(static_cast<std::size_t>(owner), amount);
                 state.special_finance = std::max(0, subtract32(state.special_finance, amount));
             }
@@ -3133,6 +3262,9 @@ struct GameSession::Impl {
             for (std::size_t i = 0; i < world.players.size(); ++i) {
                 auto &state = world.players[i].state;
                 if (static_cast<int>(i) != owner && state.controller_flags && state.special_finance) {
+                    announce_box(i, "銀行經營權易主！");
+                    announce_box(i, "%s\n\n強制償還%d元\n\n銀行特別融資！",
+                                 {BoxArgument::player(i), BoxArgument::number(state.special_finance)});
                     collect_bank_debt(i, state.special_finance);
                     state.special_finance = 0;
                 }
@@ -3177,8 +3309,12 @@ struct GameSession::Impl {
                     : 0;
             const auto total = add32(player().cash, player().bank_balance);
             if (player().bank_balance > multiply32(player().loan, 2) ||
-                (remaining_days <= 6 && static_cast<double>(total) >= player().loan * 1.1))
-                (void)repay(player().loan, false);
+                (remaining_days <= 6 && static_cast<double>(total) >= player().loan * 1.1)) {
+                const auto loan = player().loan;
+                if (repay(loan, false)) // rich4_ui_bank.asm:3629
+                    announce_box(actor(), "%s\n\n償還銀行貸款\n\n%d元",
+                                 {BoxArgument::player(actor()), BoxArgument::number(loan)});
+            }
         } else {
             const bool attempt = random.next() % 10 == 0;
             if ((attempt || add32(player().cash, player().bank_balance) < 30000) &&
@@ -3188,6 +3324,8 @@ struct GameSession::Impl {
                     player().loan = amount;
                     player().bank_balance = add32(player().bank_balance, amount);
                     set_loan_due_date(actor());
+                    announce_box(actor(), "%s\n\n向銀行貸款\n\n%d元", // rich4_ui_bank.asm:3685
+                                 {BoxArgument::player(actor()), BoxArgument::number(amount)});
                     emit(GameEventKind::bank_transfer, "电脑玩家办理贷款", amount);
                 }
             }
@@ -3226,6 +3364,9 @@ struct GameSession::Impl {
     void open_bank(bool passing) {
         resume_movement = passing;
         if (status().days_rejected_by_bank) {
+            // _rich4_ui_bank_atm_entry: "銀行拒絕往來\n\n還剩%d天！" (1000 ms), days = (byte & 0x7f) + 1.
+            announce_box(actor(), "銀行拒絕往來\n\n還剩%d天！",
+                         {BoxArgument::number((status().days_rejected_by_bank & 0x7f) + 1)}, 1000);
             emit(GameEventKind::notice, "银行暂停办理这位玩家的业务");
             leave_bank();
             return;
@@ -3613,6 +3754,9 @@ struct GameSession::Impl {
                     };
                     callbacks.voice = [this](auto slot, auto category) { voice(slot, category); };
                     callbacks.game_over = [this] { return phase == GamePhase::finished; };
+                    callbacks.box = [this](auto owner, MessageBox box) {
+                        announce_box(owner, std::move(box.format), std::move(box.arguments), box.ms);
+                    };
                     for (std::size_t slot = 4; slot < 8 && phase != GamePhase::finished; ++slot) {
                         const auto result = special_actors::turn(world, random, slot, callbacks);
                         if (!result.supported)
@@ -3633,6 +3777,24 @@ struct GameSession::Impl {
         } else {
             world.header.current_player = static_cast<std::uint32_t>(next);
             start_turn();
+        }
+    }
+    // fcn_00452444 flag 8 (rich4.asm:26158): each player in the game gets a random card, shown as
+    // a card box "<festival>\n\n%s得到%s！", then the price voice (fcn_0044f230).
+    void holiday_cards() {
+        const auto block = world.header.stage_id * 4U + world.header.map_id;
+        const char *format = block == 4   ? "銀河系和平日\n\n%s得到%s！"
+                             : block == 5 ? "恐龍蛋節\n\n%s得到%s！"
+                             : block == 6 ? "除夕\n\n%s得到%s！"
+                                          : "聖誕節\n\n%s得到%s！";
+        for (std::size_t slot = 0; slot < world.players.size(); ++slot) {
+            if (!world.players[slot].state.controller_flags)
+                continue;
+            const auto card = services::receive_random_card(world, random, slot);
+            if (!card)
+                continue;
+            announce_box(slot, format, {BoxArgument::player(slot), BoxArgument::card(card)}, 1500, card);
+            prize_voice(slot, services::card_prices[card - 1U]);
         }
     }
     void advance_day() {
@@ -3665,6 +3827,8 @@ struct GameSession::Impl {
             party && party->movie)
             effect(party->movie == 554 ? EffectKind::christmas : EffectKind::holiday_fireworks, actor(),
                    actor_point(actor()));
+        if (holidays::gives_cards(date, world.header.map_id, world.header.stage_id))
+            holiday_cards();
         if (lottery::draw_due(world.header.date)) {
             auto show = monthly_figures(); // MONTHLY: the draw show needs the tickets before the draw
             show.tickets = world.lottery_tickets;

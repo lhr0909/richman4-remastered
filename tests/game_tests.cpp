@@ -1274,9 +1274,76 @@ void landing_pauses() {
             }) && after.back().kind == rich4::EffectKind::pause && after.back().after_events == events.size(),
             "property landing must hold 8 ticks after the purchase, before the next player");
 }
+// Original message boxes (fcn_00440cac) carried by Announcement::message_box.
+std::vector<rich4::GameEvent> boxes(const std::vector<rich4::GameEvent> &events) {
+    std::vector<rich4::GameEvent> result;
+    for (const auto &event : events)
+        if (event.announcement == rich4::Announcement::message_box)
+            result.push_back(event);
+    return result;
+}
+void original_message_boxes() {
+    // core_actions:726 then fcn_0041d709: the toll box (full amount) comes before the 大財神 box,
+    // and the waived toll costs nothing.
+    auto value = world();
+    property_nodes(value);
+    value.lands[1].economy.owner_code = 2;
+    value.players[0].status.god_info = 2;
+    rich4::GameSession rich(std::move(value), 0);
+    first_landing(rich);
+    {
+        const auto events = rich.drain_events();
+        const auto toll = std::find_if(events.begin(), events.end(), [](const auto &event) {
+            return event.announcement == rich4::Announcement::toll;
+        });
+        const auto god = std::find_if(events.begin(), events.end(), [](const auto &event) {
+            return event.announcement == rich4::Announcement::message_box && event.box.format == "大財神顯靈\n\n免付%s！";
+        });
+        require(toll != events.end() && toll->amount == 150 && god != events.end() && toll < god &&
+                    god->box.arguments == std::vector{rich4::BoxArgument::fee(0)},
+                "toll box must precede the 大財神 box");
+        require(rich.world().players[0].state.cash == 100000, "大財神 must waive the toll");
+    }
+    // fcn_00452444 flag 8: on Christmas every player in the game gets a card, with a card box.
+    value = world();
+    value.header.date = {24, 12, 2026};
+    value.header.current_player = 3;
+    value.card_supply.fill(1);
+    rich4::GameSession christmas(std::move(value), 3);
+    until(christmas, [&] { return christmas.completed_days() == 1; });
+    {
+        const auto shown = boxes(christmas.drain_events());
+        unsigned gifts = 0;
+        for (const auto &event : shown)
+            if (event.box.format == "聖誕節\n\n%s得到%s！") {
+                require(event.box.card >= 1 && event.box.card <= 30 &&
+                            event.box.arguments.at(0) == rich4::BoxArgument::player(event.player),
+                        "holiday card box lacks its card or player");
+                ++gifts;
+            }
+        require(gifts == 4, "every player must receive a Christmas card");
+        for (const auto &player : christmas.world().players)
+            require(rich4::card_count(player.state.cards) == 1, "holiday card was not added");
+    }
+    // fcn_00436a5a: 3 days before the due date a human sees the loan-desk reminder; 1 day before,
+    // the box.
+    for (const auto [due, first] : {std::pair{9, "%s您好"}, std::pair{7, "距貸款到期日\n\n還剩１天！"}}) {
+        value = world();
+        value.header.current_player = 3;
+        value.players[0].state.loan = 1000;
+        value.players[0].status.loan_due_date = rich4::calendar::pack({2026, 10, static_cast<std::uint8_t>(due)});
+        rich4::GameSession reminder(std::move(value), 10);
+        until(reminder,
+              [&] { return reminder.completed_days() == 1 && reminder.phase() == rich4::GamePhase::human_ready; });
+        const auto shown = boxes(reminder.drain_events());
+        require(!shown.empty() && shown.front().box.format == first && shown.front().player == 0,
+                "loan reminder differs from the original");
+    }
+}
 int main() {
     try {
         landing_pauses();
+        original_message_boxes();
         dice_and_paths();
         dice_effect_is_presentation_only();
         parachute_marks_a_spawned_player();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "rich4/message_box.hpp"
 #include "rich4/random.hpp"
 #include "rich4/world.hpp"
 #include <functional>
@@ -43,6 +44,8 @@ struct Callbacks {
     std::function<void(std::size_t, std::uint8_t)> voice;
     std::function<bool()> game_over;
     std::function<void(std::size_t, std::uint16_t)> after_step;
+    // Optional, presentation only: an original timed box, for the actor's owner (player slot).
+    std::function<void(std::size_t, MessageBox)> box;
 };
 
 // Called only for an active actor's own turn. Expiring 1 becomes 0x80 for this

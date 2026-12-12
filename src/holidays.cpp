@@ -234,6 +234,19 @@ std::optional<Celebration> celebration(calendar::Date date, std::uint16_t map, s
     return std::nullopt;
 }
 
+bool gives_cards(calendar::Date date, std::uint16_t map, std::uint16_t stage) {
+    if (map > 3 || stage > 1)
+        throw std::invalid_argument("Holiday map/stage is outside the original eight maps");
+    const auto row = festival_row(date, map, stage);
+    if (!row)
+        return false;
+    const auto block = stage * 4U + map;
+    for (const auto &party : parties)
+        if (party.block == block && party.row == *row)
+            return (party.flags & 8U) != 0;
+    return false;
+}
+
 calendar::Date loan_due_date(calendar::Date current, std::uint16_t map, std::uint16_t stage) {
     auto date = calendar::add_days(current, 90);
     while (is_closed(date, map, stage))

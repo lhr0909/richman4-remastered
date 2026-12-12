@@ -1063,7 +1063,8 @@ class Application {
         return hold_ms_ > 0 || SDL_GetTicks() < stock_card_hold_until_ || intro_.active() || main_screen_.dice_busy() ||
                effects_.active() || messages_.active() ||
                spinners_.active() || monthly_.active() || auction_room_.sold_active() ||
-               items_.magic_cast_active(); // MONTHLY / AUCTION / MAGIC full-screen sequences
+               items_.magic_cast_active() || // MONTHLY / AUCTION / MAGIC full-screen sequences
+               items_.popup_active();        // card-art boxes are modal, like the original's
     }
     void pump_presentation() {
         while (session_ && !presentation_.empty() && !presenting()) {
@@ -1073,7 +1074,8 @@ class Application {
                 // The original's movement-state countdown (EffectKind::pause): the board stays as it
                 // is (e.g. the new owner flag / building) for N game ticks of 80 ms. Replays skip it.
                 if (!(options_.auto_rounds && !options_.play_effects))
-                    hold_ms_ = step.effect->object_kind * 80U;
+                    hold_ms_ = step.effect->property ? step.effect->property // fcn_0045285e(ms)
+                                                     : step.effect->object_kind * 80U;
             } else if (step.effect && spinners::handles(*step.effect))
                 spinners_.enqueue(std::move(*step.effect)); // SPINNERS: computer spin / wheel slow-down
             else if (step.effect && native::monthly::handles(*step.effect))
@@ -1093,6 +1095,9 @@ class Application {
         main_screen_.on_event(event, *session_, artwork_);
         if (auto item = messages::from_event(event, session_->world()))
             messages_.push(std::move(*item)); // Voices play when their bubble appears.
+        items_.observe(event, session_->world()); // card-use pop-ups, in presentation order
+        if (event.announcement == Announcement::message_box && event.box.card) // card gifts / pickups
+            items_.show_card_box(event.box.card, messages::box_text(event.box, session_->world()));
         if (event.message == "拍卖成交" || event.message == "地产拍卖流拍") // AUDIO: auction result
             auction_open_ = false;
         if (event.kind == GameEventKind::player_bankrupt)
@@ -1146,7 +1151,6 @@ class Application {
                 ++dice_by_player_[event.player];
             if (event.kind == GameEventKind::unsupported_event)
                 unsupported_.push_back(event.message);
-            items_.observe(event, session_->world());
             if (event.kind == GameEventKind::notice && event.message.starts_with("使用")) {
                 for (unsigned i = 0; i < services::card_names.size(); ++i)
                     if (event.message == "使用" + std::string(services::card_names[i])) {
@@ -1174,7 +1178,12 @@ class Application {
                 events_ << "{\"event\":" << int(event.kind) << ",\"player\":" << event.player
                         << ",\"node\":" << event.node << ",\"amount\":" << event.amount
                         << ",\"day\":" << session_->completed_days()
-                        << ",\"message\":" << quoted(event.message) << "}\n";
+                        << ",\"message\":" << quoted(event.message)
+                        << (event.announcement == Announcement::message_box
+                                ? std::string(",\"box\":") +
+                                      ::quoted(messages::box_text(event.box, session_->world()))
+                                : std::string())
+                        << "}\n";
         }
         queue_effects_before(events.size());
         pump_presentation();
@@ -1304,7 +1313,8 @@ class Application {
         if (screen_ == Screen::game && session_ && messages_.active()) {
             const auto kind = messages_.current()->kind;
             if (messages_.draw(frame_)) {
-                static constexpr std::array<const char *, 5> kinds{"bubble", "box", "news", "fortune", "god"};
+                static constexpr std::array<const char *, 6> kinds{"bubble", "box",   "news",
+                                                                   "fortune", "god", "bank-clerk"};
                 overlay_key = std::string("overlay-") + kinds.at(static_cast<std::size_t>(kind));
             }
         }
@@ -1316,10 +1326,12 @@ class Application {
             buttons_.clear(); // AUCTION: the sold sequence covers the board until it ends or is tapped
             auction_room_.draw_sold(host, session_->world());
         }
+        popup_frame_ = false;
         if (items_.popup_active() && session_ &&
             (screen_ == Screen::game || screen_ == Screen::cards || screen_ == Screen::tools)) {
             buttons_.clear();
             items_.draw_popup(frame_);
+            popup_frame_ = true; // even if it just ended: this frame registered no screen buttons
         }
         if (pad_.active()) { // The number pad is modal over every screen.
             buttons_.clear();
@@ -2163,6 +2175,8 @@ class Application {
             push_button(native::items::popup_skip_id);
             return;
         }
+        if (popup_frame_)
+            return; // a card box ended while drawing: the screen's buttons appear next frame
         if (screen_ == Screen::cards || screen_ == Screen::tools) {
             // Release on the tile uses it; if it could not be used the grid stays open, so go back.
             if (test_inventory_pushed_)
@@ -2903,6 +2917,16 @@ class Application {
         toll.second_subject = 2;
         shoot("box-toll-allied", messages::from_event(toll, world));
         shoot("box-cash", messages::from_event(event(Announcement::cash_insufficient), world));
+        const auto original_box = [&](MessageBox box) {
+            auto sample = event(Announcement::message_box);
+            sample.box = std::move(box);
+            return messages::from_event(sample, world);
+        };
+        shoot("box-god-toll", original_box({"大財神顯靈\n\n免付%s！", {BoxArgument::fee(0)}}));
+        shoot("box-magic", original_box({"%s\n\n就地加蓋房屋", {BoxArgument::player(1)}}));
+        shoot("bubble-puzzled", original_box({"？？？...", {}, 1000, 0, MessageBox::Style::bubble}));
+        shoot("bank-clerk-reminder",
+              original_box({"您向銀行借貸的\n貸款即將到期。", {}, 2000, 0, MessageBox::Style::bank_clerk}));
         auto coupon = event(Announcement::point_coupon);
         coupon.amount = 50;
         shoot("box-coupon", messages::from_event(coupon, world));
@@ -3231,6 +3255,7 @@ class Application {
     std::deque<PresentationStep> presentation_; // see observe()
     unsigned hold_ms_ = 0;                       // EffectKind::pause still to wait (game ms)
     std::optional<std::size_t> presented_player_;
+    bool popup_frame_ = false;               // a card-art box was drawn (or ended) this frame
     Uint64 effect_ticks_ = 0;                // EFFECTS: last draw_effects() time
     Uint64 effect_capture_ = 0;              // EFFECTS (--play-effects): next frame dump time
     unsigned effect_frames_ = 0;
